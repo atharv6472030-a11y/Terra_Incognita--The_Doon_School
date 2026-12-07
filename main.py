@@ -19,6 +19,8 @@ SLAM METHOD (summary - full text in README.md)
       - front sonar range to an outer end wall     -> along-track position,
         with retro-correction of earlier observations (loop-closure style)
         and online wheel-scale estimation.
+  * Start look: 90 deg pivot left + front sonar tells which side the start wall
+    is REALLY on; wall on the left -> the whole run is mirrored (left-hand rule).
   * Navigation: right-hand wall following of the outer boundary (reactive,
     does not depend on the pose estimate), one counter-clockwise lap, then a
     sensor-referenced stop on the start X.
@@ -60,7 +62,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-VERSION = "2026.12-final-r5"
+VERSION = "2026.12-final-r9"
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "terra_config.json"            # robot geometry / tuning (optional)
 CALIBRATION_PATH = HERE / "motor_calibration.json"  # written by calibration (old format kept)
@@ -128,7 +130,7 @@ class Config:
     pivot_gain: float = 2.4
     pivot_tol_deg: float = 2.0
     follow_k_e: float = 0.007         # rad per mm of wall-distance error
-    follow_phi_max: float = 0.30      # rad
+    follow_phi_max: float = 0.24      # rad (14 deg): beyond ~15 deg an HC-SR04 starts missing the wall
     follow_k_phi: float = 2.3         # 1/s
     omega_max: float = 0.9            # rad/s while driving
     run_limit_s: float = 288.0        # stop and freeze before the 300 s limit
@@ -286,7 +288,7 @@ def load_calibration(path: Path = CALIBRATION_PATH) -> MotorCalibration:
             cal.speed_curves[key] = sorted((float(p["speed_mm_s"]), float(p["pwm"])) for p in pts)
     cal.measured_curves = data.get("speed_curve_source") == "measured_raised_wheels"
     em = data.get("encoder_mode") or {}
-    cal.encoder_mode = {k: v for k, v in em.items() if k in ("left", "right") and v in ("auto", "quad", "single")}
+    cal.encoder_mode = {k: v for k, v in em.items() if k in ("left", "right") and v in ("auto", "quad", "single", "none")}
     cal.motor_swap = bool(data.get("motor_swap", False))
     fp = data.get("floor_pwm") or {}
     cal.floor_pwm = {k: float(v) for k, v in fp.items() if k in ("straight", "pivot") and 5.0 <= float(v) <= 100.0}
@@ -850,11 +852,35 @@ class DriveMixin:
     def _init_drive(self, cfg: Config, cal: MotorCalibration) -> None:
         self.wheel = {s: WheelController(cfg, cal, s) for s in ("left", "right")}
         self.speed = {"left": 0.0, "right": 0.0}
+        self.vcmd = {"left": 0.0, "right": 0.0}
+        self.slave: Optional[str] = None     # wheel with NO encoder signal: derived from the other wheel
+        self.enc_gain = {"left": 1.0, "right": 1.0}   # 1.0 on the robot (simulator fault tests only)
+
+    def _fill_slave(self, d: dict, dt: float) -> dict:
+        """One encoder is dead or unreliable: its wheel's travel is taken from the
+        commanded speed ratio times how well the HEALTHY wheel followed its command
+        (so a blocked robot still reads as blocked, a pivot as a pivot)."""
+        for side in ("left", "right"):
+            d[side] *= self.enc_gain[side]
+        sl = self.slave
+        if sl is None:
+            return d
+        g = "right" if sl == "left" else "left"
+        vg, vs = self.vcmd[g], self.vcmd[sl]
+        if abs(vs) < 1.0:
+            d[sl] = 0.0
+        elif abs(vg) > 8.0:
+            eff = max(0.0, min(1.2, (d[g] / dt) / vg))
+            d[sl] = vs * dt * eff
+        else:
+            d[sl] = vs * dt * 0.9
+        return d
 
     def _apply_duty(self, side: str, duty: float) -> None:
         raise NotImplementedError
 
     def command(self, vl: float, vr: float) -> None:
+        self.vcmd = {"left": vl, "right": vr}
         pivot = vl * vr < 0.0
         for side, v in (("left", vl), ("right", vr)):
             self._apply_duty(side, self.wheel[side].update(v, self.speed[side], self.dt, pivot))
@@ -960,29 +986,66 @@ class HardwareRobot(DriveMixin):
         turned a little forward and back.  The encoder channel that moves is that
         wheel's; its counting direction and whether both phases work are measured.
         A stale calibration is corrected in memory and in motor_calibration.json.
-        If anything is unclear, nothing is changed."""
+        An encoder that gives NO signal at all (while the other wheel's is clear) is
+        not trusted: that wheel is then followed from the healthy encoder (self.slave).
+        If anything else is unclear, nothing is changed."""
         try:
             duty = max(duty, float(self.cal.floor_pwm.get("pivot", 0)) + 6.0)
         except Exception:
             pass
         duty = min(duty, 60.0)
+        self.slave = None
         try:
-            found, sign, single, info = {}, {}, {}, []
+            res, info = {}, []
             for side in ("left", "right"):
                 r = self._spin(side, duty, 0.2)
                 self._spin(side, -duty, 0.2)                   # undo
+                res[side] = r
+            best = {}
+            for side, r in res.items():
                 ch = max(r, key=lambda c: r[c][1])
-                oth = "right" if ch == "left" else "left"
-                q, eq, ea, eb = r[ch]
-                info.append(f"{side} motor -> encoder {ch} (A={ea} B={eb} edges, quad {q:+d})")
-                if eq < 12 or r[oth][1] > 0.35 * eq:
+                best[side] = (ch, r[ch])
+                info.append(f"{side} motor -> encoder {ch} (A={r[ch][2]} B={r[ch][3]} edges, quad {r[ch][0]:+d})")
+            eq = {side: best[side][1][1] for side in best}
+            forced = {s: self.cal.encoder_mode.get(self.cal.encoder_logical_source[s]) == "none"
+                      for s in ("left", "right")}
+            found, sign, single = {}, {}, {}
+            if min(eq.values()) >= 12 and best["left"][0] != best["right"][0] and not any(forced.values()):
+                for side in ("left", "right"):
+                    ch, (q, e2, ea, eb) = best[side]
+                    other = res[side]["right" if ch == "left" else "left"]
+                    if other[1] > 0.35 * e2:
+                        return "encoder check unclear (" + "; ".join(info) + ") - calibration kept"
+                    found[side] = ch
+                    good = min(ea, eb) >= 0.3 * max(ea, eb) and abs(q) >= 0.3 * e2
+                    single[ch] = not good
+                    sign[side] = (1 if q > 0 else -1) if good else self.cal.encoder_forward_sign[side]
+                weak = min(eq, key=lambda s: eq[s])
+                strong = "right" if weak == "left" else "left"
+                ratio = eq[strong] / max(1.0, eq[weak])
+                if ratio >= 1.6:
+                    # logged only: from a 0.2 s pulse at standstill the motors' break-away
+                    # dominates, so this ratio is NOT a reliable encoder fault and is not applied
+                    info.append(f"note: {weak} wheel gave 1/{ratio:.1f} of the {strong} wheel's counts "
+                                f"in the start pulse (check the {weak} encoder plug/supply if runs drift)")
+            else:
+                # one wheel gives (almost) no encoder signal: find the healthy one
+                okside = [s for s in ("left", "right") if eq[s] >= 40 and not forced[s]]
+                if len(okside) != 1:
                     return "encoder check unclear (" + "; ".join(info) + ") - calibration kept"
-                found[side] = ch
-                good = min(ea, eb) >= 0.3 * max(ea, eb) and abs(q) >= 0.3 * eq
-                single[ch] = not good
-                sign[side] = (1 if q > 0 else -1) if good else self.cal.encoder_forward_sign[side]
-            if found["left"] == found["right"]:
-                return "encoder check unclear (both motors moved one encoder) - calibration kept"
+                g = okside[0]
+                b = "right" if g == "left" else "left"
+                if eq[b] > 4 and not forced[b]:
+                    # the weak wheel did turn its encoder a little: not dead, just unclear
+                    return "encoder check unclear (" + "; ".join(info) + ") - calibration kept"
+                gch = best[g][0]
+                found = {g: gch, b: ("right" if gch == "left" else "left")}
+                q, e2, ea, eb = best[g][1]
+                good = min(ea, eb) >= 0.3 * max(ea, eb) and abs(q) >= 0.3 * e2
+                single = {gch: not good, found[b]: True}
+                sign = {g: (1 if q > 0 else -1) if good else self.cal.encoder_forward_sign[g],
+                        b: self.cal.encoder_forward_sign[b]}
+                self.slave = b
             for ch, sg in single.items():
                 if sg:
                     self._single.add(ch)
@@ -993,6 +1056,9 @@ class HardwareRobot(DriveMixin):
             msg = "encoder check: " + ("FIXED mapping" if changed else "OK") + " | " + "; ".join(info)
             if any(single.values()):
                 msg += " | single-phase counting on " + ",".join(c for c, v in single.items() if v)
+            if self.slave:
+                msg += (f" | WARNING {self.slave.upper()} ENCODER UNRELIABLE - the {self.slave} wheel is "
+                        f"followed from the {'right' if self.slave == 'left' else 'left'} encoder")
             if changed:
                 try:
                     data = json.loads(CALIBRATION_PATH.read_text()) if CALIBRATION_PATH.exists() else {}
@@ -1005,6 +1071,10 @@ class HardwareRobot(DriveMixin):
                         msg += " (saved)"
                 except Exception as exc:
                     msg += f" (not saved: {exc})"
+            for s in ("left", "right"):
+                if forced[s] and self.slave is None:
+                    self.slave = s
+                    msg += f" | {s} encoder forced OFF in the calibration file"
             return msg
         except Exception as exc:
             return f"encoder check skipped: {exc}"
@@ -1021,6 +1091,7 @@ class HardwareRobot(DriveMixin):
         c, t = self._counts(), time.monotonic()
         dt = max(1e-3, t - self.t_prev)
         d = {s: (c[s] - self.prev[s]) * self.mmpt[s] for s in ("left", "right")}
+        d = self._fill_slave(d, dt)
         for s in d:
             self.speed[s] = 0.5 * self.speed[s] + 0.5 * d[s] / dt
         self.prev, self.t_prev, self.dt = c, t, dt
@@ -1776,7 +1847,9 @@ class LapController:
 
     def sensor_weights(self, now: float) -> dict:
         main, other = ("left", "right") if self.homing else ("right", "left")
-        if self.state in ("STOP", "FINE", "ALIGN"):
+        if self.state == "STOP":
+            return {"front": 2.0, main: 2.0, other: 0.3}
+        if self.state in ("FINE", "ALIGN"):
             return {"front": 3.0, main: 1.0, other: 0.3}
         if self.state == "PIVOT":
             return {"front": 1.0, "right": 1.0, "left": 1.0}
@@ -2145,6 +2218,14 @@ class LapController:
         self._consume_side(side, d_ref, k, sgn)
         tr = self.track
         if self.lap_complete_flag:
+            self.lap_complete_flag = False
+            if (not self.homing and k == 0 and self.est.x > self.cfg.home_box_mm
+                    and self.est.y < 400.0 and self._start_wall_clear(self.est.x)):
+                # lap done but already past the X: turn round and follow the start
+                # wall (now on the LEFT) back to the start corner
+                self._log("lap complete past the start X - turning round, homing along the start wall")
+                self.homing = True
+                return self._enter_pivot(now, +2, "FOLLOW")
             self.finish("LAP_COMPLETE")
             return 0.0, 0.0
         if tr.reset_path is None:
@@ -2208,6 +2289,9 @@ class LapController:
             if now - self.st["settle"] < 1.0:
                 return 0.0, 0.0
             f = self.f_stop
+        if not self.homing and now - self.st["settle"] < 0.9 and \
+                len([x for x in self.sens.hist["right"] if x.t >= self.st["settle"]]) < 3:
+            return 0.0, 0.0                    # wait for 3 fresh right pings: is the right side open?
         if tv is not None and f > tv + 60.0:
             f = tv                       # a sudden "far" (near-field garbage) - the wall is still there
         if self.pivots_since_fix >= 1 and not self.just_aligned and f < self.f_stop + 40.0:
@@ -2252,8 +2336,15 @@ class LapController:
         end_wall = s_hit > A - (200.0 if (home_leg or self.homing) else 150.0)
         if end_wall and not self.pose_suspect:
             self._front_fix(k, f)
-        if self.homing and end_wall:
-            return self._finish_with_alignment(now, f)
+        if self.homing:
+            near = est.x <= cfg.home_box_mm + 250.0 and est.y <= cfg.home_box_mm + 250.0
+            if end_wall and near:
+                return self._finish_with_alignment(now, f)
+            # any other face while homing: something unmapped is in the way - stop safely here
+            self._log(f"face while homing, {math.hypot(est.x - cfg.lane_mm, est.y - cfg.lane_mm):.0f} mm "
+                      "from the X - stopping")
+            self.finish("LAP_COMPLETE")
+            return 0.0, 0.0
         if home_leg and end_wall:
             if est.x <= cfg.home_box_mm:
                 return self._finish_with_alignment(now, f)
@@ -2263,12 +2354,45 @@ class LapController:
         if self.n >= 4 and end_wall and est.x < 600.0 and est.y < 600.0:
             return self._finish_with_alignment(now, f)
         self.fine_count = 0
+        if not end_wall and self._right_open_here(now):
+            # right-hand rule: right before left.  The side wall ended just before
+            # this face (too close for the convex detector) - the way on is RIGHT.
+            self.counts["convex"] += 1
+            self._log(f"face ahead f={f:.0f} but the RIGHT side is open - turning right")
+            return self._enter_pivot(now, -1, "BLIND")
         if end_wall:
             self.max_leg = max(self.max_leg, self.n + 1)
         self.counts["concave"] += 1
         self.convex_chain = 0
         self._log(f"concave stop f={f:.0f} {'(outer wall)' if end_wall else '(obstacle face)'}")
         return self._enter_pivot(now, +1, "FOLLOW")
+
+    def _start_wall_clear(self, x_mm: float) -> bool:
+        """No mapped obstacle attached to the start wall between the start corner and x_mm."""
+        cs = self.cfg.cell_mm
+        for cells in getattr(self.mapper, "obstacles", []):
+            for r, c in cells:
+                if r * cs < 500.0 and c * cs < x_mm + 100.0:
+                    return False
+        return True
+
+    def _right_open_here(self, now: float) -> bool:
+        """Stopped at a face: is there a passage on the RIGHT?  Needs every fresh
+        right ping (>= 3, robot standing still) to be far or silent, AND the
+        followed wall to have been lost already while approaching."""
+        if self.homing:
+            return False
+        t0 = self.st.get("settle", now)
+        fresh = [x for x in self.sens.hist["right"] if x.t >= t0]
+        if len(fresh) < 3:
+            return False
+        lim = max(self.d_ref + 200.0, 300.0)
+        if not all(x.d is None or x.d > lim for x in fresh):
+            return False
+        if sum(1 for x in fresh if x.d is not None) == 0 and self.track.far < 2:
+            return False                      # silent only (oblique?) and no earlier evidence
+        before = [x for x in list(self.sens.hist["right"]) if x.t < t0][-3:]
+        return self.track.far >= 2 or (len(before) >= 2 and all(x.d is None or x.d > lim for x in before))
 
     def _finish_with_alignment(self, now: float, f: float) -> tuple:
         err = f - self.f_stop
@@ -2941,9 +3065,13 @@ class RoomController(LapController):
                 x, y, th = self.truth_pose()
                 self.P0_truth = (x, y, th - CARD[self.n % 4])
             self._log(f"first corner at ({self.gx:.0f},{self.gy:.0f}) - following the walls")
+        self.fine_count = 0
+        if not self.returning and self._right_open_here(now):
+            self.counts["convex"] += 1
+            self._log(f"wall ahead f={f:.0f} but the RIGHT side is open - turning right")
+            return self._enter_pivot(now, -1, "BLIND")
         self.counts["concave"] += 1
         self.convex_chain = 0
-        self.fine_count = 0
         self._log(f"wall ahead f={f:.0f} - turning left")
         return self._enter_pivot(now, +1, "FOLLOW")
 
@@ -3422,25 +3550,145 @@ def wait_for_start(io, cfg: Config, sens: SensorBank, est: PoseEstimator, use_bu
     return out
 
 
-def check_start_wiring(io, sens: SensorBank, med: dict) -> tuple[Optional[float], str]:
-    """At the start the wall is 150 mm from the centre on the robot's RIGHT and
-    the corridor is open on its LEFT.  If the readings say the opposite, the
-    side sensors are crossed: swap them in software for this run."""
+class MirrorIO:
+    """Runs the whole program as its own mirror image.  Used when the robot is
+    put down with the start wall on its LEFT: left/right wheels and left/right
+    side sonars are exchanged at the io boundary, so the software keeps doing
+    exactly what it was tested for (wall on its 'right', right-hand rule) and
+    the real robot does the mirror image (wall on its left, left-hand rule,
+    turns in the opposite direction).  The finished map is flipped back."""
+    _SW = {"left": "right", "right": "left"}
+
+    def __init__(self, io):
+        self._io = io
+        self.mirrored = True
+
+    def __getattr__(self, name):
+        return getattr(self._io, name)
+
+    def command(self, vl: float, vr: float) -> None:
+        self._io.command(vr, vl)
+
+    def read_wheels(self) -> tuple[float, float]:
+        dl, dr = self._io.read_wheels()
+        return dr, dl
+
+    def sonar_cycle(self, fire: Optional[str], now: Optional[float] = None) -> list:
+        out = self._io.sonar_cycle(self._SW.get(fire, fire), now)
+        return [Reading(self._SW.get(r.name, r.name), r.d, r.t) for r in out]
+
+
+def _start_pivot(io, cfg: Config, th: float, target: float, timeout_s: float = 7.0) -> float:
+    """Pivot on the spot until the encoder heading reaches target (rad).
+    Returns the updated encoder heading."""
+    track = cfg.track_eff
+    io.read_wheels()
+    t0 = io.now()
+    while True:
+        now = io.now()
+        dl, dr = io.read_wheels()
+        th += (dr - dl) / track
+        err = target - th
+        if abs(err) < math.radians(2.0) or now - t0 > timeout_s:
+            break
+        w = clamp(cfg.pivot_gain * err, -cfg.pivot_rate_max, cfg.pivot_rate_max)
+        if abs(w) < cfg.pivot_rate_min:
+            w = math.copysign(cfg.pivot_rate_min, w)
+        v = w * track / 2.0
+        io.command(-v, v)
+        io.sleep_until(now + cfg.tick_s)
+    io.brake()
+    t1 = io.now() + 0.35
+    while io.now() < t1:                         # let it settle, count the coast
+        now = io.now()
+        dl, dr = io.read_wheels()
+        th += (dr - dl) / track
+        io.brake()
+        io.sleep_until(now + cfg.tick_s)
+    if hasattr(io, "take_bump"):
+        io.take_bump()
+    return th
+
+
+def _front_median(io, cfg: Config, secs: float = 0.7) -> Optional[float]:
+    vals = []
+    io.sonar_cycle(None, io.now())
+    t_end = io.now() + secs
+    while True:
+        now = io.now()
+        fire = "front" if now < t_end else None
+        for rd in io.sonar_cycle(fire, now):
+            if rd.name == "front" and rd.d is not None:
+                vals.append(rd.d)
+        if fire is None:
+            break
+        io.sleep_until(now + max(cfg.ping_interval_s, 0.07))
+    return float(np.median(vals)) if len(vals) >= 3 else None
+
+
+def check_start_wiring(io, cfg: Config, sens: SensorBank, med: dict):
+    """Find out where the start wall REALLY is.
+
+    The side reading alone cannot tell 'wall on the left' from 'sensors
+    crossed', and guessing wrong mirrors every steering correction (the robot
+    then steers INTO the wall, bumps and loops).  So, when one side clearly
+    has the wall and the other is open, the robot pivots 90 deg LEFT, reads
+    the FRONT sonar (which needs no left/right wiring) and pivots back:
+      front sees the wall  -> the wall is physically on the LEFT
+      front sees far/open  -> the wall is physically on the RIGHT
+    Then: the side sensor that saw the wall becomes the software 'right'
+    sensor, and if the wall is on the left the whole run is mirrored
+    (left-hand rule).  Returns (io, r0, note, mirrored)."""
     def near(v):
-        return v is not None and 30.0 <= v <= 220.0
+        return v is not None and 30.0 <= v <= 260.0
     r, l = med.get("right"), med.get("left")
-    # only when unambiguous: something close on the left (e.g. an obstacle next
-    # to the start spot) could otherwise look like the start wall
-    if not near(r) and near(l) and hasattr(io, "swap_side_sonars"):
+    rs = "no echo" if r is None else f"{r:.0f}"
+    ls = "no echo" if l is None else f"{l:.0f}"
+    if not near(r) and not near(l):
+        return io, r, (f"WARNING: no wall beside the robot at the start (right {rs}, left {ls} mm) - "
+                       f"put it on the X with a wall beside it"), False
+    if near(r) and near(l) and abs(r - l) < 45.0:
+        # a corridor (an obstacle right beside the start spot): a look cannot tell
+        # which side is the outer wall - keep the normal right-hand run
+        return io, r, f"start: corridor (right {rs}, left {ls} mm) - normal right-hand run", False
+    # the closer side is the start wall (the X is 150 mm from it); the other side
+    # may also echo (an obstacle, a corner) - the front look below decides
+    if near(r) and (not near(l) or r <= l):
+        # the usual placement: wall on the right, plugs as labelled - start at once
+        return io, r, f"start: wall on the RIGHT (right {rs}, left {ls} mm) - normal run", False
+    near_name, near_d, far_d = "left", l, r
+    if os.environ.get("TERRA_NOLOOK"):          # test hook: trust the plug labels
+        io = MirrorIO(io)
+        sens.swap_sides()
+        return io, near_d, f"start: wall on the LEFT (right {rs}, left {ls} mm) - MIRRORED run (no look)", True
+    wall_phys, F = near_name, None
+    try:
+        th = _start_pivot(io, cfg, 0.0, math.pi / 2)
+        F = _front_median(io, cfg)
+        _start_pivot(io, cfg, th, 0.0)
+        far_eff = 2500.0 if far_d is None else far_d
+        if F is not None and abs(F - near_d) < abs(F - far_eff) and F < near_d + 120.0:
+            wall_phys = "left"
+        elif F is None or abs(F - far_eff) <= abs(F - near_d):
+            wall_phys = "right"
+    except Exception as exc:                                  # never block the start
+        F = None
+        wall_phys = near_name
+        print(f"start look failed ({exc}) - using side readings")
+    crossed = near_name != wall_phys
+    mirrored = wall_phys == "left"
+    if crossed and hasattr(io, "swap_side_sonars"):
         io.swap_side_sonars()
         sens.swap_sides()
-        rr = "no echo" if r is None else f"{r:.0f} mm"
-        return l, (f"SIDE SENSORS CROSSED: right read {rr}, left read {l:.0f} mm -> swapped in software "
-                   f"(run menu 4 -> c to store this)")
-    if not near(r):
-        rr = "no echo" if r is None else f"{r:.0f} mm"
-        return r, f"WARNING: right sensor reads {rr} at the start - is the wall on the robot's RIGHT?"
-    return r, ""
+    if mirrored:
+        io = MirrorIO(io)
+        sens.swap_sides()
+    fs = "no echo" if F is None else f"{F:.0f}"
+    note = (f"start look: right {rs}, left {ls}, front-after-left-turn {fs} mm -> wall physically on the "
+            f"{wall_phys.upper()}"
+            + (" | side sensor plugs CROSSED - swapped in software" if crossed else " | sensor plugs OK")
+            + (" | MIRRORED run (left-hand wall following, map flipped back)" if mirrored else ""))
+    return io, near_d, note, mirrored
 
 
 def run_competition(io, cfg: Config, use_button: bool = True, dashboard: bool = False,
@@ -3453,13 +3701,15 @@ def run_competition(io, cfg: Config, use_button: bool = True, dashboard: bool = 
     tele = Telemetry("COMPETITION" if label == "competition" else "PRACTICE LAP")
     server = start_dashboard(cfg, tele) if dashboard else None
     if not quiet:
-        print("\nREADY.  Robot centre on the X, facing along the wall that is on its RIGHT.")
+        print("\nREADY.  Robot centre on the X, facing along a wall (wall on its left OR right - it checks).")
         print("Press and release the start button." if use_button else "Starting...")
     med = wait_for_start(io, cfg, sens, est, use_button, status_cb)
     enc_note = io.verify_encoders() if hasattr(io, "verify_encoders") else ""
     if enc_note and not quiet:
         print(enc_note)
-    r0, wiring_note = check_start_wiring(io, sens, med)
+    io, r0, wiring_note, mirrored = check_start_wiring(io, cfg, sens, med)
+    if mirrored:
+        est.ratio = 1.0 / est.ratio       # right/left wheel-size ratio seen through the mirror
     if wiring_note and not quiet:
         print("\n" + wiring_note)
     ctl = LapController(cfg, est, sens, mapper, io.now())
@@ -3476,6 +3726,8 @@ def run_competition(io, cfg: Config, use_button: bool = True, dashboard: bool = 
     t_run = run_controller(io, cfg, est, sens, mapper, ctl, tele, button_stop=use_button,
                            rebuild_every=3.0 if dashboard else None, quiet=quiet)
     binary = mapper.freeze()                      # THE official map - never rebuilt after this
+    if mirrored:
+        binary = np.ascontiguousarray(binary[::-1])   # mirror image -> real arena (start wall on top)
     report = {
         "version": VERSION, "label": label, "result": ctl.result, "run_time_s": round(t_run, 2),
         "pose_end": [round(est.x, 1), round(est.y, 1), round(math.degrees(est.th), 1)],
@@ -3483,7 +3735,8 @@ def run_competition(io, cfg: Config, use_button: bool = True, dashboard: bool = 
         "obstacles": [[list(c) for c in cells] for cells in mapper.obstacles],
         "faces": {k: v[0] for k, v in mapper.faces.items()},
         "counts": ctl.counts, "net_turns": ctl.n, "odometry_scale": round(est.scale, 4),
-        "track_mult": round(est.track_mult, 4), "wheel_ratio": round(est.ratio, 5),
+        "track_mult": round(est.track_mult, 4),
+        "wheel_ratio": round(1.0 / est.ratio if mirrored else est.ratio, 5), "mirrored": mirrored,
         "lane_reference_mm": round(ctl.d_ref, 1), "wiring_note": wiring_note, "log": ctl.log[-1500:],
     }
     if not getattr(io, "is_sim", False):
@@ -4378,6 +4631,13 @@ class SimWorld:
                 best_n = nx[0] if tx1 >= ty1 else ny[0]
         return best_t, best_n
 
+    def mirror_y(self) -> None:
+        """Flip the arena top-to-bottom (test: robot put down with the wall on its LEFT)."""
+        A = self.A
+        self.truth = np.ascontiguousarray(self.truth[::-1])
+        self.rects = [(x0, A - y1, x1, A - y0) for (x0, y0, x1, y1) in self.rects]
+        self.convex = [(px, A - py) for px, py in self.convex]
+
     def inside_wall(self, x: float, y: float) -> bool:
         if x < 0 or y < 0 or x > self.A or y > self.A:
             return True
@@ -4447,6 +4707,9 @@ class SimRobot(DriveMixin):
         d = {s: self.acc[s] for s in ("left", "right")}
         self.acc = {"left": 0.0, "right": 0.0}
         dt = max(1e-3, self.t - self.t_prev)
+        for side, scale in getattr(self, "enc_fault", {}).items():     # weak / dead encoder (test only)
+            d[side] *= scale
+        d = self._fill_slave(d, dt)
         for s in d:
             self.speed[s] = 0.5 * self.speed[s] + 0.5 * d[s] / dt
         self.t_prev, self.dt = self.t, dt
@@ -4609,17 +4872,30 @@ def score_map(binary: np.ndarray, truth: np.ndarray) -> dict:
 
 
 def simulate_once(seed: int, harsh: bool = False, verbose: bool = False, cfg: Optional[Config] = None,
-                  wiring_swapped: bool = False) -> dict:
+                  wiring_swapped: bool = False, enc_fault: Optional[dict] = None,
+                  slave: Optional[str] = None, gain: Optional[dict] = None,
+                  wall_left: bool = False) -> dict:
     cfg = cfg or Config()
     world = SimWorld(cfg, seed)
     if wiring_swapped and world.truth[2:6, 0:4].any():
         wiring_swapped = False     # something close on the LEFT at the start: a crossed pair
                                    # cannot be told apart there - calibration (menu 4 c) covers it
-    io = SimRobot(cfg, world, seed, harsh, wiring_swapped)
+    start = None
+    if wall_left:                  # put down with the start wall on the robot's LEFT
+        world.mirror_y()
+        rs = random.Random(seed * 31 + 7)
+        start = (cfg.lane_mm + rs.uniform(-4, 4), world.A - cfg.lane_mm + rs.uniform(-4, 4),
+                 math.radians(rs.uniform(-1.5, 1.5)))
+    io = SimRobot(cfg, world, seed, harsh, wiring_swapped, start=start)
+    io.enc_fault = dict(enc_fault or {})
+    io.slave = slave
+    if gain:
+        io.enc_gain.update(gain)
     rep = run_competition(io, cfg, use_button=False, quiet=not verbose)
     sc = score_map(rep["binary"], world.truth)
     return {"seed": seed, "result": rep["result"], "time": rep["run_time_s"],
-            "final_mm": round(math.hypot(io.x - cfg.lane_mm, io.y - cfg.lane_mm), 1),
+            "final_mm": round(math.hypot(io.x - cfg.lane_mm,
+                                         io.y - ((world.A - cfg.lane_mm) if wall_left else cfg.lane_mm)), 1),
             "contacts": io.contacts, **sc, "obstacles": len(world.obstacles),
             "rep": rep, "world": world, "io": io}
 
@@ -4628,14 +4904,14 @@ def run_self_test(n: int = 12, harsh: bool = False, seed0: int = 1) -> int:
     print(f"Terra Incognita self-test: {n} random legal arenas{' (harsh)' if harsh else ''}")
     rows, fails = [], 0
     for i in range(n):
-        r = simulate_once(seed0 + i, harsh, wiring_swapped=(i % 4 == 3))
+        r = simulate_once(seed0 + i, harsh, wiring_swapped=(i % 4 == 3), wall_left=(i % 2 == 1))
         ok = r["result"] == "HOME" and r["contacts"] == 0 and r["F"] <= 4 and r["final_mm"] <= 40
         fails += 0 if ok else 1
         rows.append(r)
         print(f"  arena {r['seed']:3d}: {r['result']:18s} map {r['points']:5.1f}/70 "
               f"(C={r['C']:3d} F={r['F']:2d} W={r['W']:3d}, {r['obstacles']} obst)  "
               f"home {r['final_mm']:5.1f} mm  contacts {r['contacts']}  {r['time']:5.1f} s"
-              f"{'  [side sensors crossed -> auto-swapped]' if r['rep'].get('wiring_note', '').startswith('SIDE') else ''}"
+              f"{'  [wall on LEFT -> mirrored]' if r['rep'].get('mirrored') else ''}{'  [plugs crossed -> swapped]' if 'CROSSED' in r['rep'].get('wiring_note', '') else ''}"
               f"{'' if ok else '   <-- check'}")
     pts = [r["points"] for r in rows]
     print(f"Mean map score {np.mean(pts):.1f}/70, min {min(pts):.1f}; "
